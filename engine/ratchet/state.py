@@ -39,7 +39,27 @@ def _is_counter(value: object) -> bool:
 
 
 def _message_key_from(root_key: bytes, chain_key: bytes, counter: int) -> bytes:
-    return _hmac(root_key, b"/message" + chain_key)
+    # The counter is part of the keyed input, so every message step yields a
+    # distinct message key even though root and chain key may be unchanged.
+    return _hmac(root_key, b"/message" + chain_key + _counter_bytes(counter))
+
+
+def _expire_skipped(state: dict) -> None:
+    """Drop skipped entries that outlived the age limit.
+
+    The age of an entry is the number of ratchet steps taken since it was
+    stored (``stored_at`` records the session position at storage time), so a
+    jump that moves the counter over the entry does not age it.
+    """
+    age_limit = state.get("max_skip_age", MAX_SKIP_AGE)
+    current = state.get("counter", 0)
+    expired = [
+        counter
+        for counter, entry in state["skipped"].items()
+        if current - entry.get("stored_at", current) > age_limit
+    ]
+    for counter in expired:
+        del state["skipped"][counter]
 
 
 def advance(state: dict) -> dict:
@@ -56,13 +76,16 @@ def advance(state: dict) -> dict:
     """
     counter = state["counter"] + 1
     chain_key = _hmac(state["chain_key"], b"/chain" + _counter_bytes(counter))
+    root_key = _hmac(state["root_key"], b"/root" + chain_key)
     state["chain_key"] = chain_key
+    state["root_key"] = root_key
     state["counter"] = counter
     if counter > state.get("highest", 0):
         state["highest"] = counter
+    _expire_skipped(state)
     return {
         "counter": counter,
-        "root_key": state["root_key"],
+        "root_key": root_key,
         "chain_key": chain_key,
         "skipped": len(state["skipped"]),
     }
@@ -79,10 +102,20 @@ def message_key(state: dict, counter: int) -> bytes:
     """
     if not _is_counter(counter):
         raise ValueError("counter must be a non negative integer")
+    _expire_skipped(state)
+    # Out of order delivery: the key for this counter was stored when the
+    # session jumped over it. Consume the stored entry, exactly once.
+    if counter in state["skipped"]:
+        entry = state["skipped"].pop(counter)
+        state.setdefault("used", []).append(counter)
+        return entry["key"]
     if counter < state["counter"]:
         raise ValueError("counter already passed")
+    used = state.setdefault("used", [])
+    if counter in used:
+        raise ValueError("message key already handed out")
     key = _message_key_from(state["root_key"], state["chain_key"], counter)
-    state.setdefault("used", []).append(counter)
+    used.append(counter)
     return key
 
 
@@ -100,19 +133,35 @@ def skip_keys(state: dict, until: int, policy: dict | None = None) -> dict:
         raise ValueError("until must be a non negative integer")
     if until < state["counter"]:
         raise ValueError("until must not move the counter backwards")
+    policy = policy or {}
+    max_skip = policy.get("max_skip", state.get("max_skip", MAX_SKIP))
     start = state["counter"]
+    jump = until - start
+    if jump > max_skip:
+        raise ValueError(f"skip limit exceeded: {jump}>{max_skip}")
     chain_key = state["chain_key"]
     root_key = state["root_key"]
     stored: list[int] = []
+    pending: dict[int, dict] = {}
     for counter in range(start, until):
-        _message_key_from(root_key, chain_key, counter)
+        key = _message_key_from(root_key, chain_key, counter)
+        # The entry is born at the session position reached by the jump, so
+        # its age only counts ratchet steps taken after it was stored.
+        pending[counter] = {"key": key, "stored_at": until}
         stored.append(counter)
-        chain_key = _hmac(chain_key, b"/chain" + _counter_bytes(counter + 1))
+        # Mirror advance() at step counter+1: both keys derive with the same
+        # new counter, so a jump reproduces exactly the state of stepping
+        # through the same range one message at a time.
+        step = counter + 1
+        chain_key = _hmac(chain_key, b"/chain" + _counter_bytes(step))
+        root_key = _hmac(root_key, b"/root" + chain_key)
+    state["skipped"].update(pending)
     state["chain_key"] = chain_key
+    state["root_key"] = root_key
     state["counter"] = until
     if until > state.get("highest", 0):
         state["highest"] = until
-    return {"skipped": until - start, "stored": stored, "counter": until}
+    return {"skipped": jump, "stored": stored, "counter": until}
 
 
 def store_skipped(state: dict, keys: dict) -> dict:
@@ -139,7 +188,7 @@ def store_skipped(state: dict, keys: dict) -> dict:
             raise ValueError("duplicate counter")
         if key_bytes in known:
             raise ValueError("duplicate message key")
-        pending[counter] = {"key": key_bytes}
+        pending[counter] = {"key": key_bytes, "stored_at": state["counter"]}
         known.add(key_bytes)
         stored.append(counter)
     state["skipped"].update(pending)
@@ -158,7 +207,8 @@ def take_skipped(state: dict, counter: int) -> bytes:
     """
     if not _is_counter(counter):
         raise ValueError("counter must be a non negative integer")
-    entry = state["skipped"].get(counter)
+    _expire_skipped(state)
+    entry = state["skipped"].pop(counter, None)
     if entry is None:
         raise KeyError(counter)
     state.setdefault("used", []).append(counter)
@@ -172,7 +222,14 @@ def check_counter(state: dict, counter: int) -> bool:
     accepted, and the jump may not be larger than the skip limit. A counter
     behind the current one is a rollback and is refused.
     """
-    return isinstance(counter, int)
+    if not _is_counter(counter) or counter < 0:
+        return False
+    if counter < state["counter"]:
+        return False
+    max_skip = state.get("max_skip", MAX_SKIP)
+    if counter - state["counter"] > max_skip:
+        return False
+    return True
 
 
 def validate_state(state: dict) -> list[str]:
@@ -185,6 +242,10 @@ def validate_state(state: dict) -> list[str]:
     counter = state.get("counter")
     if not _is_counter(counter):
         problems.append("counter_invalid")
+    else:
+        highest = state.get("highest")
+        if _is_counter(highest) and counter < highest:
+            problems.append(f"counter_rollback:{counter}<{highest}")
     skipped = state.get("skipped", {})
     max_skip = state.get("max_skip", MAX_SKIP)
     if len(skipped) > max_skip:
@@ -208,7 +269,6 @@ def ratchet_batch(sessions: dict) -> dict:
     Returns a dictionary with sessions, count and advanced.
     """
     results: dict[str, dict] = {}
-    shared = next(iter(sessions.values()), None)
-    for session_id in sessions:
-        results[session_id] = advance(shared)
+    for session_id, session_state in sessions.items():
+        results[session_id] = advance(session_state)
     return {"sessions": results, "count": len(results), "advanced": len(results)}
